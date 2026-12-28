@@ -1,0 +1,1861 @@
+diff --git a/src/core/dsstore.cpp b/src/core/dsstore.cpp
+index a59cb44..67d08c9 100644
+--- a/src/core/dsstore.cpp
++++ b/src/core/dsstore.cpp
+@@ -11,6 +11,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <filesystem>
++#include <map>
+ #include <set>
+ #include <utility>
+ #include <vector>
+@@ -255,6 +256,8 @@ struct Record
+     std::string type;
+     std::string_view blob;
+     uint32_t number = 0;
++    // The value as stored, for writing the record back.
++    std::string_view raw;
+ };
+ 
+ class Store
+@@ -362,6 +365,7 @@ private:
+         }
+         if (at + size > data.size())
+             return false;
++        record->raw = data.substr(at, size);
+         *offset = at + size;
+         return true;
+     }
+@@ -559,4 +563,347 @@ std::optional<FolderLayout> readFolderLayout(const std::string& folder)
+     return parseFolderLayout(*data, folder);
+ }
+ 
++// ---------------------------------------------------------------------------
++// Writing
++// ---------------------------------------------------------------------------
++
++namespace {
++
++constexpr uint32_t kPageSize = 0x1000;
++constexpr int kMaximumWidth = 31;
++
++void putBe32(std::string& out, uint32_t value)
++{
++    out += char(value >> 24);
++    out += char(value >> 16 & 0xff);
++    out += char(value >> 8 & 0xff);
++    out += char(value & 0xff);
++}
++
++void putBe16(std::string& out, uint32_t value)
++{
++    out += char(value >> 8 & 0xff);
++    out += char(value & 0xff);
++}
++
++// The name as UTF-16, big-endian, and its length in code units.
++std::string utf16Name(const std::string& name, uint32_t* units)
++{
++    std::string out;
++    *units = 0;
++    for (size_t i = 0; i < name.size();) {
++        const uint8_t lead = uint8_t(name[i]);
++        uint32_t c = lead;
++        size_t length = 1;
++        if (lead >= 0xf0 && lead < 0xf8) {
++            c = lead & 0x07;
++            length = 4;
++        } else if (lead >= 0xe0) {
++            c = lead & 0x0f;
++            length = 3;
++        } else if (lead >= 0xc0) {
++            c = lead & 0x1f;
++            length = 2;
++        }
++        for (size_t k = 1; k < length && i + k < name.size(); ++k)
++            c = c << 6 | (uint8_t(name[i + k]) & 0x3f);
++        i += length;
++        if (c >= 0x10000) {
++            c -= 0x10000;
++            putBe16(out, 0xd800 + (c >> 10));
++            putBe16(out, 0xdc00 + (c & 0x3ff));
++            *units += 2;
++        } else {
++            putBe16(out, c);
++            *units += 1;
++        }
++    }
++    return out;
++}
++
++// A record to write: the value is the bytes after the type code.
++struct OutRecord
++{
++    std::string name;
++    std::string code;
++    std::string type;
++    std::string value;
++    std::string sortName;
++    std::string encoded;
++};
++
++std::string asciiLower(std::string text)
++{
++    for (char& c : text) {
++        if (c >= 'A' && c <= 'Z')
++            c = char(c - 'A' + 'a');
++    }
++    return text;
++}
++
++void encode(OutRecord& record)
++{
++    uint32_t units = 0;
++    const std::string name = utf16Name(record.name, &units);
++    std::string out;
++    putBe32(out, units);
++    out += name;
++    out += record.code;
++    out += record.type;
++    out += record.value;
++    record.encoded = std::move(out);
++    record.sortName = asciiLower(record.name);
++}
++
++// Finder's order: file names without regard to case, then the code.
++bool recordLess(const OutRecord& a, const OutRecord& b)
++{
++    if (a.sortName != b.sortName)
++        return a.sortName < b.sortName;
++    if (a.name != b.name)
++        return a.name < b.name;
++    return a.code < b.code;
++}
++
++// The tree's nodes as blocks of the file, numbered from 2 (0 is the root
++// block, 1 the tree's header).
++class TreeBuilder
++{
++public:
++    explicit TreeBuilder(const std::vector<OutRecord>& records)
++        : m_records(records)
++    {
++    }
++
++    struct Built
++    {
++        uint32_t block = 0;
++        uint32_t levels = 0;
++    };
++
++    Built build(size_t from, size_t to)
++    {
++        size_t bytes = 0;
++        for (size_t i = from; i < to; ++i)
++            bytes += m_records[i].encoded.size();
++        if (8 + bytes <= kPageSize)
++            return leaf(from, to);
++
++        // An internal node holds the separators between its children; about
++        // half a page of them, then each child is built the same way.
++        const size_t count = to - from;
++        const size_t average = std::max<size_t>(1, bytes / count);
++        size_t separators = std::max<size_t>(1, std::min(count - 1, (kPageSize / 2) / (average + 4)));
++        while (true) {
++            size_t size = 8 + 4;
++            for (size_t k = 0; k < separators; ++k)
++                size += 4 + m_records[from + (k + 1) * count / (separators + 1)].encoded.size();
++            if (size <= kPageSize || separators == 1)
++                break;
++            separators = std::max<size_t>(1, separators / 2);
++        }
++        std::vector<Built> children;
++        std::vector<size_t> at;
++        size_t start = from;
++        for (size_t k = 0; k < separators; ++k) {
++            const size_t separator = from + (k + 1) * count / (separators + 1);
++            children.push_back(build(start, separator));
++            at.push_back(separator);
++            start = separator + 1;
++        }
++        children.push_back(build(start, to));
++
++        std::string node;
++        putBe32(node, children.back().block);
++        putBe32(node, uint32_t(separators));
++        uint32_t levels = 0;
++        for (size_t k = 0; k < separators; ++k) {
++            putBe32(node, children[k].block);
++            node += m_records[at[k]].encoded;
++        }
++        for (const Built& child : children)
++            levels = std::max(levels, child.levels);
++        return {add(std::move(node)), levels + 1};
++    }
++
++    const std::vector<std::string>& nodes() const { return m_nodes; }
++
++private:
++    Built leaf(size_t from, size_t to)
++    {
++        std::string node;
++        putBe32(node, 0);
++        putBe32(node, uint32_t(to - from));
++        for (size_t i = from; i < to; ++i)
++            node += m_records[i].encoded;
++        return {add(std::move(node)), 0};
++    }
++
++    uint32_t add(std::string node)
++    {
++        m_nodes.push_back(std::move(node));
++        return uint32_t(m_nodes.size() + 1);
++    }
++
++    const std::vector<OutRecord>& m_records;
++    std::vector<std::string> m_nodes;
++};
++
++int widthFor(size_t bytes)
++{
++    int width = 5;
++    while ((size_t(1) << width) < bytes)
++        ++width;
++    return width;
++}
++
++// The buddy allocator's file, laid out in one go: the header, the tree's
++// header and the root block, then the nodes, with every gap and all the room
++// after the last block on the free lists.
++std::string assemble(const std::vector<std::string>& nodes, uint32_t rootNode, uint32_t levels, uint32_t records)
++{
++    const uint32_t blocks = uint32_t(nodes.size()) + 2;
++    const size_t offsetsBytes = size_t((blocks + 255) / 256 * 256) * 4;
++    // Room for the free lists as they can be at most: a gap's blocks and the
++    // blocks after the end, a few dozen entries.
++    const size_t rootBound = 8 + offsetsBytes + 4 + 1 + 4 + 4 + 32 * 4 + 4 * 96;
++    const int rootWidth = widthFor(std::max<size_t>(rootBound, 2048));
++    const size_t rootSize = size_t(1) << rootWidth;
++
++    std::vector<uint64_t> addresses(blocks);
++    std::vector<std::vector<uint32_t>> freeLists(kMaximumWidth + 1);
++    const auto freeRange = [&](uint64_t start, uint64_t end) {
++        // Largest aligned blocks first.
++        while (start < end) {
++            int width = 5;
++            while (width < kMaximumWidth && start % (uint64_t(1) << (width + 1)) == 0
++                   && start + (uint64_t(1) << (width + 1)) <= end)
++                ++width;
++            freeLists[size_t(width)].push_back(uint32_t(start));
++            start += uint64_t(1) << width;
++        }
++    };
++
++    uint64_t cursor = 64;
++    addresses[1] = 32 | 5;
++    const auto place = [&](size_t size, int width) {
++        const uint64_t aligned = (cursor + size - 1) / size * size;
++        freeRange(cursor, aligned);
++        cursor = aligned + size;
++        return aligned | uint64_t(width);
++    };
++    addresses[0] = place(rootSize, rootWidth);
++    std::vector<size_t> nodeSizes;
++    for (size_t i = 0; i < nodes.size(); ++i) {
++        const int width = widthFor(nodes[i].size());
++        addresses[i + 2] = place(size_t(1) << width, width);
++    }
++    // Everything after the last block, up to 2 GiB, is free.
++    freeRange(cursor, uint64_t(1) << kMaximumWidth);
++
++    std::string root;
++    putBe32(root, blocks);
++    putBe32(root, 0);
++    for (uint32_t i = 0; i < offsetsBytes / 4; ++i)
++        putBe32(root, i < blocks ? uint32_t(addresses[i]) : 0);
++    putBe32(root, 1);
++    root += char(4);
++    root += "DSDB";
++    putBe32(root, 1);
++    for (const std::vector<uint32_t>& list : freeLists) {
++        putBe32(root, uint32_t(list.size()));
++        for (const uint32_t offset : list)
++            putBe32(root, offset);
++    }
++    // The free lists were counted at most; a block of that size holds them.
++    root.resize(rootSize, '\0');
++
++    std::string tree;
++    putBe32(tree, rootNode);
++    putBe32(tree, levels);
++    putBe32(tree, records);
++    putBe32(tree, uint32_t(nodes.size()));
++    putBe32(tree, kPageSize);
++
++    // The file starts 4 bytes before the allocator's offset 0.
++    std::string file(4 + cursor, '\0');
++    const auto put = [&file](uint64_t offset, const std::string& bytes) {
++        std::memcpy(file.data() + 4 + offset, bytes.data(), bytes.size());
++    };
++    std::string header;
++    putBe32(header, 1);
++    file.replace(0, 4, header);
++    std::string bud = "Bud1";
++    putBe32(bud, uint32_t(addresses[0] & ~uint64_t(0x1f)));
++    putBe32(bud, uint32_t(rootSize));
++    putBe32(bud, uint32_t(addresses[0] & ~uint64_t(0x1f)));
++    // What Finder's own files keep in the rest of the header.
++    putBe32(bud, 0x100c);
++    putBe32(bud, 0x87b);
++    putBe32(bud, 0x200);
++    putBe32(bud, 0);
++    put(0, bud);
++    put(32, tree);
++    put(addresses[0] & ~uint64_t(0x1f), root);
++    for (size_t i = 0; i < nodes.size(); ++i)
++        put(addresses[i + 2] & ~uint64_t(0x1f), nodes[i]);
++    return file;
++}
++
++} // namespace
++
++std::optional<std::string> serializeIconPositions(std::string_view existing,
++                                                  const std::map<std::string, ui::PointF>& positions,
++                                                  const std::function<bool(const std::string&)>& keepOther)
++{
++    std::vector<Record> stored;
++    if (!existing.empty() && !Store(existing).read(&stored))
++        return std::nullopt;
++
++    std::vector<OutRecord> records;
++    for (const Record& record : stored) {
++        if (record.code == "Iloc" && record.name != ".") {
++            if (positions.contains(record.name) || (keepOther && !keepOther(record.name)))
++                continue;
++        }
++        records.push_back({record.name, record.code, record.type, std::string(record.raw), {}, {}});
++    }
++    for (const auto& [name, place] : positions) {
++        std::string value;
++        putBe32(value, 16);
++        putBe32(value, uint32_t(int32_t(std::lround(place.x))));
++        putBe32(value, uint32_t(int32_t(std::lround(place.y))));
++        // As Finder writes the rest: 0xffffffff, 0xffff, 0.
++        putBe32(value, 0xffffffffu);
++        putBe16(value, 0xffff);
++        putBe16(value, 0);
++        records.push_back({name, "Iloc", "blob", std::move(value), {}, {}});
++    }
++    if (records.empty() && existing.empty())
++        return std::nullopt;
++    for (OutRecord& record : records)
++        encode(record);
++    std::sort(records.begin(), records.end(), recordLess);
++
++    TreeBuilder builder(records);
++    const TreeBuilder::Built root = builder.build(0, records.size());
++    return assemble(builder.nodes(), root.block, root.levels, uint32_t(records.size()));
++}
++
++bool writeIconPositions(const std::string& folder, const std::map<std::string, ui::PointF>& positions)
++{
++    const std::string path = folder + "/.DS_Store";
++    const std::optional<std::string> existing = base::file::read(path);
++    const std::optional<std::string> data = serializeIconPositions(
++            existing.value_or(std::string()), positions, [&folder](const std::string& name) {
++                std::error_code error;
++                return fs::exists(fs::symlink_status(folder + "/" + name, error));
++            });
++    if (!data)
++        return false;
++    if (existing && *existing == *data)
++        return true;
++    return base::file::writeAtomically(path, *data);
++}
++
+ } // namespace fm
+diff --git a/src/core/dsstore.h b/src/core/dsstore.h
+index 37ae600..dbb51f7 100644
+--- a/src/core/dsstore.h
++++ b/src/core/dsstore.h
+@@ -7,6 +7,7 @@
+ 
+ #include "ui/geometry.h"
+ 
++#include <functional>
+ #include <map>
+ #include <optional>
+ #include <string>
+@@ -44,4 +45,20 @@ std::optional<FolderLayout> parseFolderLayout(std::string_view data, const std::
+ // The folder's own .DS_Store file read; reads the disk.
+ std::optional<FolderLayout> readFolderLayout(const std::string& folder);
+ 
++// A .DS_Store file's contents with the icon places (Iloc records, centres in
++// points from the content's top left, by file name) of `positions` in it,
++// as Finder keeps them. `existing` is the file as it is now, or empty for
++// none: every record of it stays as it is, and only the places change.
++// Places of names not in `positions` stay when keepOther says so (all do
++// without it). Nothing when `existing` is no .DS_Store file, so that what
++// another system keeps in it is never thrown away, or when there is nothing
++// to write.
++std::optional<std::string> serializeIconPositions(std::string_view existing,
++                                                  const std::map<std::string, ui::PointF>& positions,
++                                                  const std::function<bool(const std::string&)>& keepOther = {});
++// The folder's own .DS_Store file written with these places, as the
++// listed files have them; the places of files that are gone are dropped, the
++// rest of the file stays. False when it could not be written.
++bool writeIconPositions(const std::string& folder, const std::map<std::string, ui::PointF>& positions);
++
+ } // namespace fm
+diff --git a/src/desktop/desktopview.cpp b/src/desktop/desktopview.cpp
+index 8c77259..21e29e5 100644
+--- a/src/desktop/desktopview.cpp
++++ b/src/desktop/desktopview.cpp
+@@ -19,7 +19,9 @@
+ #include "ui/window.h"
+ 
+ #include <algorithm>
++#include <charconv>
+ #include <cmath>
++#include <system_error>
+ 
+ namespace fm {
+ 
+@@ -201,6 +203,14 @@ DesktopGridView::DesktopGridView(FolderModel& model)
+     m_subscriptions.push_back(model.move.connect([this](int x, int y, const std::vector<std::string>& urls) {
+         moveToCell(x, y, urls);
+     }));
++    // A renamed icon stays where it was put.
++    m_subscriptions.push_back(model.renaming.connect([this](const std::string& from, const std::string& to) {
++        const auto found = m_free.find(from);
++        if (found == m_free.end())
++            return;
++        m_free[to] = found->second;
++        freePositionsChanged.emit();
++    }));
+ }
+ 
+ DesktopGridView::~DesktopGridView() = default;
+@@ -353,7 +363,7 @@ void DesktopGridView::layout()
+     FolderView::layout();
+ }
+ 
+-ui::RectF DesktopGridView::cellRect(int cell) const
++ui::RectF DesktopGridView::gridCellRect(int cell) const
+ {
+     // Flowing top to bottom: a stripe is a column.
+     const int column = cell / std::max(1, m_rows);
+@@ -361,8 +371,60 @@ ui::RectF DesktopGridView::cellRect(int cell) const
+     return {m_grid.x + column * m_cellWidth, m_grid.y + row * m_cellHeight, m_cellWidth, m_cellHeight};
+ }
+ 
++ui::RectF DesktopGridView::cellRect(int cell) const
++{
++    if (!m_free.empty()) {
++        if (const std::optional<ui::RectF> free = freeRect(cell))
++            return *free;
++    }
++    return gridCellRect(cell);
++}
++
++std::optional<ui::RectF> DesktopGridView::freeRect(int cell) const
++{
++    const int row = m_positioner.rowAt(cell);
++    if (row < 0)
++        return std::nullopt;
++    const FileItemPtr item = model().item(row);
++    if (!item)
++        return std::nullopt;
++    const auto found = m_free.find(item->url);
++    if (found == m_free.end())
++        return std::nullopt;
++    const double right = m_grid.x + m_grid.width;
++    return keptInside({right - found->second.x - m_cellWidth, m_grid.y + found->second.y, m_cellWidth, m_cellHeight});
++}
++
++// Inside the work area, so a smaller screen or a bigger icon size never
++// leaves an icon out of reach.
++ui::RectF DesktopGridView::keptInside(ui::RectF rect) const
++{
++    const ui::RectF area = m_workArea.width > 0 ? m_workArea : localRect();
++    rect.x = std::clamp(rect.x, area.x, std::max(area.x, area.x + area.width - rect.width));
++    rect.y = std::clamp(rect.y, area.y, std::max(area.y, area.y + area.height - rect.height));
++    return rect;
++}
++
++void DesktopGridView::setFreeRect(const std::string& url, const ui::RectF& wanted)
++{
++    const ui::RectF rect = keptInside(wanted);
++    const double right = m_grid.x + m_grid.width;
++    m_free[url] = {std::round(right - (rect.x + rect.width)), std::round(rect.y - m_grid.y)};
++}
++
+ int DesktopGridView::indexAt(ui::PointF content) const
+ {
++    if (!m_free.empty()) {
++        // Icons can sit anywhere: the topmost one under the point.
++        for (int cell = m_positioner.cellCount() - 1; cell >= 0; --cell) {
++            if (m_positioner.isBlank(cell))
++                continue;
++            if (hitsItem(cell, content))
++                return cell;
++        }
++        return -1;
++    }
++
+     const double x = content.x - m_grid.x;
+     const double y = content.y - m_grid.y;
+     if (x < 0 || y < 0 || x >= m_grid.width || y >= m_grid.height)
+@@ -485,6 +547,10 @@ ui::PointF DesktopGridView::cellNear(ui::PointF point) const
+ 
+ void DesktopGridView::moveToCell(int x, int y, const std::vector<std::string>& urls)
+ {
++    if (!m_snapToGrid) {
++        moveFree(x, y, urls);
++        return;
++    }
+     // A drag that started on an icon keeps the selection's shape: every icon
+     // moves as many cells as the grabbed one. A drop from elsewhere lands on
+     // the cell under the pointer.
+@@ -519,4 +585,131 @@ void DesktopGridView::moveToCell(int x, int y, const std::vector<std::string>& u
+         m_positioner.move(moves);
+ }
+ 
++void DesktopGridView::moveFree(int x, int y, const std::vector<std::string>& urls)
++{
++    // A drag that started on an icon moves every dragged icon by the distance
++    // the pointer travelled. A drop from elsewhere puts the icons' centres
++    // under the pointer, each a little below and beside the one before.
++    const int anchor = model().dragging() ? dragIndex() : -1;
++    const ui::PointF travel {x - dragGrab().x, y - dragGrab().y};
++    double stagger = 0;
++    bool moved = false;
++    for (const std::string& url : urls) {
++        const int cell = m_positioner.cellOfUrl(url);
++        if (cell < 0)
++            continue;
++        ui::RectF rect = cellRect(cell);
++        if (anchor >= 0) {
++            rect.x += travel.x;
++            rect.y += travel.y;
++        } else {
++            rect.x = x - rect.width / 2 + stagger;
++            rect.y = y - rect.height / 2 + stagger;
++            stagger += 16;
++        }
++        setFreeRect(url, rect);
++        moved = true;
++    }
++    if (!moved)
++        return;
++    contentView()->requestLayout();
++    updateItems();
++    freePositionsChanged.emit();
++}
++
++void DesktopGridView::setSnapToGrid(bool snap)
++{
++    if (snap == m_snapToGrid)
++        return;
++    m_snapToGrid = snap;
++    if (snap)
++        snapAllToGrid();
++}
++
++void DesktopGridView::cleanUp()
++{
++    snapAllToGrid();
++}
++
++void DesktopGridView::cleanUpBy(CleanUpKey key)
++{
++    // The desktop fills from the rightmost column, from the top; an icon past
++    // the grid's last cell takes the first free one.
++    std::vector<std::pair<int, int>> moves;
++    int ordinal = 0;
++    for (const int row : rowsForCleanUp(model(), key)) {
++        const FileItemPtr file = model().item(row);
++        const int from = file ? m_positioner.cellOfUrl(file->url) : -1;
++        if (from < 0)
++            continue;
++        const int stripe = m_columns - 1 - ordinal / std::max(1, m_rows);
++        moves.emplace_back(from, stripe >= 0 ? stripe * m_rows + ordinal % std::max(1, m_rows) : -1);
++        ++ordinal;
++    }
++    m_free.clear();
++    if (!moves.empty())
++        m_positioner.move(moves);
++    contentView()->requestLayout();
++    updateItems();
++    freePositionsChanged.emit();
++}
++
++// Every free icon moves to the cell nearest to where it is drawn; the
++// positioner sorts out icons that want the same cell.
++void DesktopGridView::snapAllToGrid()
++{
++    if (m_free.empty())
++        return;
++    std::vector<std::pair<int, int>> moves;
++    for (const auto& [url, offset] : m_free) {
++        const int from = m_positioner.cellOfUrl(url);
++        if (from < 0)
++            continue;
++        const ui::RectF rect = cellRect(from);
++        const ui::PointF cell = cellNear({rect.x, rect.y});
++        moves.emplace_back(from, int(cell.x) * m_rows + int(cell.y));
++    }
++    m_free.clear();
++    if (!moves.empty())
++        m_positioner.move(moves);
++    contentView()->requestLayout();
++    updateItems();
++    freePositionsChanged.emit();
++}
++
++std::vector<std::string> DesktopGridView::freePositions() const
++{
++    std::vector<std::string> positions;
++    for (const auto& [url, offset] : m_free) {
++        // A file that is gone keeps no place; none are dropped while the
++        // folder is still being listed.
++        if (model().status() != FolderModel::Status::Listing && m_positioner.cellOfUrl(url) < 0)
++            continue;
++        positions.push_back(url);
++        positions.push_back(std::to_string(std::lround(offset.x)));
++        positions.push_back(std::to_string(std::lround(offset.y)));
++    }
++    return positions;
++}
++
++void DesktopGridView::setFreePositions(const std::vector<std::string>& positions)
++{
++    if (m_snapToGrid || positions.size() % 3 != 0)
++        return;
++    std::map<std::string, ui::PointF> free;
++    for (size_t at = 0; at + 2 < positions.size(); at += 3) {
++        int right = 0;
++        int top = 0;
++        const std::string& r = positions[at + 1];
++        const std::string& t = positions[at + 2];
++        if (std::from_chars(r.data(), r.data() + r.size(), right).ec != std::errc()
++            || std::from_chars(t.data(), t.data() + t.size(), top).ec != std::errc())
++            continue;
++        free[positions[at]] = {double(right), double(top)};
++    }
++    m_free = std::move(free);
++    contentView()->requestLayout();
++    updateItems();
++}
++
+ } // namespace fm
+diff --git a/src/desktop/desktopview.h b/src/desktop/desktopview.h
+index 2b1e97c..ecc3a76 100644
+--- a/src/desktop/desktopview.h
++++ b/src/desktop/desktopview.h
+@@ -4,8 +4,12 @@
+ #pragma once
+ 
+ #include "model/positioner.h"
++#include "views/cleanup.h"
+ #include "views/icongridview.h"
+ 
++#include <map>
++#include <optional>
++#include <string>
+ #include <vector>
+ 
+ namespace fm {
+@@ -45,6 +49,21 @@ public:
+ 
+     void revealIndex(int) override {}
+ 
++    // Snap to grid, off by default as on macOS: a dropped icon stays exactly
++    // where it was let go. On, icons sit on the cells and a dropped icon takes
++    // the nearest one.
++    bool snapToGrid() const { return m_snapToGrid; }
++    void setSnapToGrid(bool snap);
++    // Puts every freely placed icon on its nearest cell; the mode is kept.
++    void cleanUp();
++    // Lines every icon up on the grid in the order the key gives, from the top right.
++    void cleanUpBy(CleanUpKey key);
++    // The free positions as triples: url, pixels from the grid's right edge,
++    // pixels from its top. Icons without one sit on their cell.
++    std::vector<std::string> freePositions() const;
++    void setFreePositions(const std::vector<std::string>& positions);
++    base::Signal<> freePositionsChanged;
++
+     std::function<void()> onIconSizeChanged;
+ 
+ protected:
+@@ -64,12 +83,24 @@ protected:
+ 
+ private:
+     void updateMetrics();
++    // The cell's place on the grid, wherever its icon is drawn.
++    ui::RectF gridCellRect(int cell) const;
++    std::optional<ui::RectF> freeRect(int cell) const;
++    ui::RectF keptInside(ui::RectF rect) const;
++    void setFreeRect(const std::string& url, const ui::RectF& rect);
++    // A drop in free mode: the icons keep the pixel offset they were dragged by.
++    void moveFree(int x, int y, const std::vector<std::string>& urls);
++    void snapAllToGrid();
+     // A drop of the files at a point: the icons go to the cell under it,
+     // keeping their arrangement when the drag started on one of them.
+     void moveToCell(int x, int y, const std::vector<std::string>& urls);
+     ui::PointF cellNear(ui::PointF point) const;
+ 
+     Positioner m_positioner;
++    bool m_snapToGrid = false;
++    // Free mode: url -> (distance of the icon's right edge from the grid's
++    // right edge, distance of its top from the grid's top), whole pixels.
++    std::map<std::string, ui::PointF> m_free;
+     double m_maximumIconSize = 256;
+     ui::RectF m_workArea;
+     ui::RectF m_grid;
+diff --git a/src/desktop/desktopwindow.cpp b/src/desktop/desktopwindow.cpp
+index f2d67d1..ca430fb 100644
+--- a/src/desktop/desktopwindow.cpp
++++ b/src/desktop/desktopwindow.cpp
+@@ -91,6 +91,8 @@ DesktopWindow::DesktopWindow(ui::TrustedConnection* connection, FileManagerHost&
+     base::Settings settings(settingsPath());
+     m_view->setMaximumIconSize(double(settings.intValue("Desktop/maximumIconSize", 256)));
+     m_view->setIconSize(double(settings.intValue("Desktop/iconSize", 64)));
++    // As on macOS, icons stay where they are dropped unless Snap to Grid is on.
++    m_view->setSnapToGrid(settings.boolValue("Desktop/snapToGrid", false));
+     m_view->onIconSizeChanged = [this] {
+         base::Settings settings(settingsPath());
+         settings.setValue("Desktop/iconSize", int(std::lround(m_view->iconSize())));
+@@ -113,6 +115,10 @@ DesktopWindow::DesktopWindow(ui::TrustedConnection* connection, FileManagerHost&
+         if (!m_restoring)
+             m_saveLayout.start();
+     }));
++    m_subscriptions.push_back(m_view->freePositionsChanged.connect([this] {
++        if (!m_restoring)
++            m_saveLayout.start();
++    }));
+     m_subscriptions.push_back(m_view->positioner().changed.connect([this] {
+         if (!m_layoutLoaded)
+             m_restoreLayout.start();
+@@ -284,6 +290,16 @@ std::string DesktopWindow::layoutKey() const
+     return "DesktopIconLayout/layout.v3." + name;
+ }
+ 
++std::string DesktopWindow::freeLayoutKey() const
++{
++    std::string name = m_output;
++    for (char& c : name) {
++        if (c == '/' || c == '\\')
++            c = '_';
++    }
++    return "DesktopIconLayout/free.v1." + name;
++}
++
+ void DesktopWindow::loadLayout()
+ {
+     const ui::RectF grid = m_view->gridRect();
+@@ -300,6 +316,15 @@ void DesktopWindow::loadLayout()
+             m_view->positioner().setPositions(std::move(positions));
+         }
+     }
++    const std::string free = settings.stringValue(freeLayoutKey());
++    if (!free.empty()) {
++        if (const auto stored = base::json::Value::parse(free); stored && stored->isArray()) {
++            std::vector<std::string> positions;
++            for (const base::json::Value& value : stored->toArray())
++                positions.push_back(value.toString());
++            m_view->setFreePositions(positions);
++        }
++    }
+     m_layoutLoaded = true;
+     m_restoring = false;
+     m_saveLayout.start();
+@@ -309,6 +334,7 @@ void DesktopWindow::saveLayout()
+ {
+     if (!m_layoutLoaded || m_restoring || m_restoreLayout.isActive())
+         return;
++    saveFreeLayout();
+     const std::vector<std::string>& positions = m_view->positioner().positions();
+     // Less than one record: the folder is not listed yet, and saving would
+     // wipe the layout of an empty desktop.
+@@ -321,6 +347,18 @@ void DesktopWindow::saveLayout()
+     settings.setValue(layoutKey(), base::json::Value(std::move(array)).serialize());
+ }
+ 
++void DesktopWindow::saveFreeLayout()
++{
++    // While listing, the files are not all known and some positions would be dropped.
++    if (m_model->status() == FolderModel::Status::Listing)
++        return;
++    base::json::Value::Array array;
++    for (const std::string& value : m_view->freePositions())
++        array.push_back(value);
++    base::Settings settings(settingsPath());
++    settings.setValue(freeLayoutKey(), base::json::Value(std::move(array)).serialize());
++}
++
+ // The icons keep their places, the selection and an open rename; only text changes.
+ void DesktopWindow::retranslate()
+ {
+@@ -357,6 +395,20 @@ void DesktopWindow::updateMainMenu()
+ void DesktopWindow::showContextMenu(ui::PointF position)
+ {
+     m_menu = createFolderMenu(*m_model);
++    // On the bare desktop, the arrangement: icons on a grid or wherever they are put.
++    if (!m_model->hasSelection()) {
++        m_menu->addSeparator();
++        const size_t snap = m_menu->addItem(tr("Snap to Grid"), [this] {
++            const bool snapped = !m_view->snapToGrid();
++            m_view->setSnapToGrid(snapped);
++            base::Settings settings(settingsPath());
++            settings.setValue("Desktop/snapToGrid", snapped);
++        });
++        m_menu->setItemChecked(snap, m_view->snapToGrid());
++        m_menu->addItem(tr("Clean Up"), [this] { m_view->cleanUp(); });
++        ui::Menu* cleanUpBy = m_menu->addSubmenu(tr("Clean Up By"));
++        fillCleanUpBy(*cleanUpBy, true, [this](CleanUpKey key) { m_view->cleanUpBy(key); });
++    }
+     m_menu->popup(m_window.get(), position);
+ }
+ 
+diff --git a/src/desktop/desktopwindow.h b/src/desktop/desktopwindow.h
+index 4069dd5..e64f4b2 100644
+--- a/src/desktop/desktopwindow.h
++++ b/src/desktop/desktopwindow.h
+@@ -64,7 +64,9 @@ private:
+     bool handleKey(const ui::KeyEvent& event);
+     void loadLayout();
+     void saveLayout();
++    void saveFreeLayout();
+     std::string layoutKey() const;
++    std::string freeLayoutKey() const;
+ 
+     ui::TrustedConnection* m_connection;
+     FileManagerHost& m_host;
+diff --git a/src/model/foldermodel.cpp b/src/model/foldermodel.cpp
+index c054365..0f1a6c8 100644
+--- a/src/model/foldermodel.cpp
++++ b/src/model/foldermodel.cpp
+@@ -1603,7 +1603,8 @@ bool FolderModel::canDropUrls(const std::vector<std::string>& urls, int row, uin
+             return false;
+     }
+ 
+-    if (m_isDesktop && m_dragging && row == -1 && isDropBetweenSharedViews(urls, targetUrl))
++    // Dropping on empty space in the folder the files are already in only moves them.
++    if ((m_isDesktop || m_placesDrops) && m_dragging && row == -1 && isDropBetweenSharedViews(urls, targetUrl))
+         return true;
+ 
+     const bool moving = action == ui::MoveAction;
+@@ -1666,17 +1667,20 @@ void FolderModel::drop(const std::vector<std::string>& urls, int row, uint32_t a
+     if (m_dragging && row == -1) {
+         // The files are here already: no rows come for them, so a position kept
+         // for their names would only move some later file of the same name.
+-        setSortMode(-1);
++        // Only the desktop keeps the order the icons came in; a folder keeps its sort.
++        if (m_isDesktop)
++            setSortMode(-1);
+         move.emit(x, y, urls);
+         return;
+     }
+ 
+     if (!isDropBetweenSharedViews(urls, targetUrl)) {
+-        if (m_isDesktop && row == -1) {
++        if ((m_isDesktop || m_placesDrops) && row == -1) {
+             for (const std::string& url : urls)
+                 m_dropTargetPositions[fileName(localPathOf(url))] = {x, y};
+             // The first file takes the cell itself; the rest spread out from it.
+-            reserveCell(fileName(localPathOf(urls.front())), cell);
++            if (m_isDesktop)
++                reserveCell(fileName(localPathOf(urls.front())), cell);
+             m_dropTargetPositionsCleanup.start();
+         }
+ 
+diff --git a/src/model/foldermodel.h b/src/model/foldermodel.h
+index 7ceb3c6..1757cf9 100644
+--- a/src/model/foldermodel.h
++++ b/src/model/foldermodel.h
+@@ -71,6 +71,8 @@ public:
+ 
+     void setHost(FolderModelHost* host) { m_host = host; }
+     bool isDesktop() const { return m_isDesktop; }
++    // Files dropped on a free-placement view arrive where they were let go.
++    void setPlacesDrops(bool places) { m_placesDrops = places; }
+     // Folders opened here, and the enclosing one, open in windows of their
+     // own, as on the desktop.
+     void setOpensFoldersInWindows(bool inWindows);
+@@ -302,6 +304,7 @@ private:
+ 
+     FolderModelHost* m_host;
+     const bool m_isDesktop;
++    bool m_placesDrops = false;
+     bool m_foldersInWindows = false;
+     DirectoryLister m_lister;
+     FolderContents m_contents;
+diff --git a/src/views/cleanup.h b/src/views/cleanup.h
+new file mode 100644
+index 0000000..c48faab
+--- /dev/null
++++ b/src/views/cleanup.h
+@@ -0,0 +1,71 @@
++// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
++// SPDX-License-Identifier: BSD-3-Clause
++
++#pragma once
++
++#include "core/fileitem.h"
++#include "model/foldermodel.h"
++
++#include "base/collator.h"
++
++#include <algorithm>
++#include <numeric>
++#include <string>
++#include <vector>
++
++namespace fm {
++
++// What View > Clean Up By lines the icons up by.
++enum class CleanUpKey {
++    Name,
++    Kind,
++    DateModified,
++    DateCreated,
++    DateLastOpened,
++    Size,
++};
++
++// The folder's rows in the order the key gives, the name between equals.
++inline std::vector<int> rowsForCleanUp(const FolderModel& model, CleanUpKey key)
++{
++    std::vector<int> rows;
++    for (int row = 0; row < model.count(); ++row) {
++        if (!model.isBlank(row))
++            rows.push_back(row);
++    }
++    base::Collator collator;
++    collator.setNumericMode(true);
++    const auto byName = [&](const FileItem& a, const FileItem& b) { return collator.compare(a.text(), b.text()); };
++    std::stable_sort(rows.begin(), rows.end(), [&](int first, int second) {
++        const FileItemPtr a = model.item(first);
++        const FileItemPtr b = model.item(second);
++        if (!a || !b)
++            return bool(a) > bool(b);
++        int order = 0;
++        switch (key) {
++        case CleanUpKey::Name:
++            break;
++        case CleanUpKey::Kind:
++            order = collator.compare(a->typeDescription, b->typeDescription);
++            break;
++        // Newest first, as Finder lists dates.
++        case CleanUpKey::DateModified:
++            order = a->modified == b->modified ? 0 : (a->modified > b->modified ? -1 : 1);
++            break;
++        case CleanUpKey::DateCreated:
++            order = a->created == b->created ? 0 : (a->created > b->created ? -1 : 1);
++            break;
++        case CleanUpKey::DateLastOpened:
++            order = a->accessed == b->accessed ? 0 : (a->accessed > b->accessed ? -1 : 1);
++            break;
++        // Largest first.
++        case CleanUpKey::Size:
++            order = a->size == b->size ? 0 : (a->size > b->size ? -1 : 1);
++            break;
++        }
++        return order != 0 ? order < 0 : byName(*a, *b) < 0;
++    });
++    return rows;
++}
++
++} // namespace fm
+diff --git a/src/views/foldermenu.cpp b/src/views/foldermenu.cpp
+index d8c1bb4..edd0196 100644
+--- a/src/views/foldermenu.cpp
++++ b/src/views/foldermenu.cpp
+@@ -167,4 +167,29 @@ std::unique_ptr<ui::Menu> createFolderMenu(FolderModel& model)
+     return menu;
+ }
+ 
++void fillCleanUpBy(ui::Menu& menu, bool enabled, const std::function<void(CleanUpKey)>& cleanUpBy)
++{
++    menu.clear();
++    const auto row = [&](const std::string& text, CleanUpKey key) {
++        const size_t index = menu.addItem(text, [cleanUpBy, key] { cleanUpBy(key); });
++        menu.setItemEnabled(index, enabled);
++    };
++    row(tr("Name"), CleanUpKey::Name);
++    row(tr("Kind"), CleanUpKey::Kind);
++    row(tr("Date Last Opened"), CleanUpKey::DateLastOpened);
++    row(tr("Date Modified"), CleanUpKey::DateModified);
++    row(tr("Date Created"), CleanUpKey::DateCreated);
++    row(tr("Size"), CleanUpKey::Size);
++}
++
++void addCleanUpRows(ui::Menu& menu, bool enabled, const std::function<void()>& cleanUp,
++                    const std::function<void(CleanUpKey)>& cleanUpBy)
++{
++    menu.addSeparator();
++    const size_t index = menu.addItem(tr("Clean Up"), cleanUp);
++    menu.setItemEnabled(index, enabled);
++    ui::Menu* by = menu.addSubmenu(tr("Clean Up By"));
++    fillCleanUpBy(*by, enabled, cleanUpBy);
++}
++
+ } // namespace fm
+diff --git a/src/views/foldermenu.h b/src/views/foldermenu.h
+index 5dd9a18..2cbbbbf 100644
+--- a/src/views/foldermenu.h
++++ b/src/views/foldermenu.h
+@@ -4,7 +4,9 @@
+ #pragma once
+ 
+ #include "core/common.h"
++#include "views/cleanup.h"
+ 
++#include <functional>
+ #include <memory>
+ #include <string>
+ 
+@@ -23,4 +25,10 @@ void triggerAction(FolderModel& model, const std::string& name);
+ // selection's with one. The model's actions are prepared first.
+ std::unique_ptr<ui::Menu> createFolderMenu(FolderModel& model);
+ 
++// The rows of Clean Up By, in the menu after clearing it: one per key.
++void fillCleanUpBy(ui::Menu& menu, bool enabled, const std::function<void(CleanUpKey)>& cleanUpBy);
++// Clean Up and Clean Up By at the end of a menu, as Finder's desktop menu has them.
++void addCleanUpRows(ui::Menu& menu, bool enabled, const std::function<void()>& cleanUp,
++                    const std::function<void(CleanUpKey)>& cleanUpBy);
++
+ } // namespace fm
+diff --git a/src/views/folderpage.cpp b/src/views/folderpage.cpp
+index 9472531..bae40b2 100644
+--- a/src/views/folderpage.cpp
++++ b/src/views/folderpage.cpp
+@@ -14,6 +14,8 @@
+ 
+ #include "base/event_loop.h"
+ #include "base/i18n.h"
++#include "core/dsstore.h"
++
+ #include "base/url.h"
+ #include "ui/header_backdrop.h"
+ #include "ui/keys.h"
+@@ -30,6 +32,18 @@ using cutefish::i18n::tr;
+ 
+ namespace fm {
+ 
++// The folder's path when it is a local one, which keeps its icons' places in
++// a .DS_Store file of its own.
++static std::optional<std::string> localFolder(const std::string& url)
++{
++    std::optional<std::string> local = url.starts_with('/') ? std::optional<std::string>(url) : base::url::toLocalFile(url);
++    if (!local || local->empty())
++        return std::nullopt;
++    while (local->size() > 1 && local->ends_with('/'))
++        local->pop_back();
++    return local;
++}
++
+ static constexpr double kSmallSpacing = 6;
+ static constexpr double kLargeSpacing = 12;
+ 
+@@ -65,6 +79,7 @@ FolderPage::FolderPage(FolderModelHost* host, const Start& start)
+         watchFolder();
+         applySort();
+         loadArrangement();
++        loadPlaces();
+         if (m_view) {
+             m_view->reset();
+             m_pendingViewPosition = m_model->viewPosition();
+@@ -114,7 +129,10 @@ FolderPage::FolderPage(FolderModelHost* host, const Start& start)
+     applySort();
+ }
+ 
+-FolderPage::~FolderPage() = default;
++FolderPage::~FolderPage()
++{
++    *m_alive = false;
++}
+ 
+ void FolderPage::watchFolder()
+ {
+@@ -271,6 +289,87 @@ void FolderPage::loadArrangement()
+             });
+ }
+ 
++void FolderPage::loadPlaces()
++{
++    m_placesJob = {};
++    m_places.clear();
++    applyPlaces();
++    const std::string url = m_model->url();
++    const std::optional<std::string> folder = localFolder(url);
++    if (!folder)
++        return;
++    m_placesJob = base::runInThread(
++            [folder = *folder] {
++                std::map<std::string, ui::PointF> places;
++                if (const std::optional<FolderLayout> layout = readFolderLayout(folder))
++                    places = layout->positions;
++                return places;
++            },
++            [this, url](std::map<std::string, ui::PointF> places) {
++                if (url != m_model->url())
++                    return;
++                m_places = std::move(places);
++                applyPlaces();
++            });
++}
++
++void FolderPage::applyPlaces()
++{
++    if (auto* grid = dynamic_cast<FolderGridView*>(m_view))
++        grid->setPlaces(m_places);
++}
++
++void FolderPage::savePlaces(const std::map<std::string, ui::PointF>& places)
++{
++    m_places = places;
++    const std::optional<std::string> folder = localFolder(m_model->url());
++    if (!folder)
++        return;
++    if (m_writing) {
++        m_pendingWrite = std::make_pair(*folder, places);
++        return;
++    }
++    writePlaces(*folder, places);
++}
++
++void FolderPage::writePlaces(const std::string& folder, std::map<std::string, ui::PointF> places)
++{
++    m_writing = true;
++    m_writeJob = base::runInThread(
++            [folder, places = std::move(places)] { return writeIconPositions(folder, places); },
++            [this, alive = m_alive](bool) {
++                m_writing = false;
++                if (!m_pendingWrite)
++                    return;
++                // Not from inside the job's own answer: the next one replaces it.
++                base::EventLoop::current()->post([this, alive] {
++                    if (!*alive || m_writing || !m_pendingWrite)
++                        return;
++                    auto next = std::move(*m_pendingWrite);
++                    m_pendingWrite.reset();
++                    writePlaces(next.first, std::move(next.second));
++                });
++            });
++}
++
++bool FolderPage::canCleanUp() const
++{
++    const auto* grid = dynamic_cast<const FolderGridView*>(m_view);
++    return grid && grid->freePlacement();
++}
++
++void FolderPage::cleanUp()
++{
++    if (auto* grid = dynamic_cast<FolderGridView*>(m_view))
++        grid->cleanUp();
++}
++
++void FolderPage::cleanUpBy(CleanUpKey key)
++{
++    if (auto* grid = dynamic_cast<FolderGridView*>(m_view))
++        grid->cleanUpBy(key);
++}
++
+ void FolderPage::createView()
+ {
+     m_viewMethod = wantedViewMethod();
+@@ -284,8 +383,18 @@ void FolderPage::createView()
+         view = addChild<FolderListView>(*m_model);
+     else
+         view = addChild<FolderGridView>(*m_model);
+-    if (auto* grid = dynamic_cast<FolderGridView*>(view))
++    auto* grid = dynamic_cast<FolderGridView*>(view);
++    if (grid) {
+         grid->setArrangement(m_arrangement);
++        grid->setPlaces(m_places);
++        grid->onPlacesChanged = [this, grid](const std::map<std::string, ui::PointF>& places) {
++            // Not a view that is on its way out.
++            if (m_view == grid)
++                savePlaces(places);
++        };
++    }
++    // Files dropped on the icon view stay where they were let go.
++    m_model->setPlacesDrops(grid != nullptr);
+     view->setBottomCornerRadius(ui::Theme::current().windowRadius);
+     m_view = view;
+     m_preview->attach(m_model.get(), view);
+diff --git a/src/views/folderpage.h b/src/views/folderpage.h
+index d507aba..ecfa12a 100644
+--- a/src/views/folderpage.h
++++ b/src/views/folderpage.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include "core/common.h"
++#include "views/cleanup.h"
+ 
+ #include "base/file_watcher.h"
+ #include "base/signal.h"
+@@ -11,7 +12,9 @@
+ #include "ui/view.h"
+ 
+ #include <cmath>
++#include <map>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -67,6 +70,12 @@ public:
+     // an open rename stay.
+     void retranslate();
+ 
++    // View > Clean Up and Clean Up By, for the icon view of a folder whose
++    // icons are placed freely.
++    bool canCleanUp() const;
++    void cleanUp();
++    void cleanUpBy(CleanUpKey key);
++
+     std::function<void(const std::string& url)> onOpenInNewTab;
+     std::function<void()> onCloseRequested;
+     std::function<void()> onRequestPathEditor;
+@@ -88,6 +97,12 @@ private:
+     // The grid for an arranged folder, else the preference's view.
+     int wantedViewMethod() const;
+     void loadArrangement();
++    // The icons' places the folder's .DS_Store keeps, read in the background.
++    void loadPlaces();
++    void applyPlaces();
++    // Written in the background, one write at a time; the last places win.
++    void savePlaces(const std::map<std::string, ui::PointF>& places);
++    void writePlaces(const std::string& folder, std::map<std::string, ui::PointF> places);
+     void restoreViewPosition(bool complete);
+     bool handleKey(const ui::KeyEvent& event);
+ 
+@@ -104,6 +119,12 @@ private:
+     // The folder whose arrangement was looked for.
+     std::string m_arrangementUrl;
+     base::Job m_arrangementJob;
++    std::map<std::string, ui::PointF> m_places;
++    base::Job m_placesJob;
++    base::Job m_writeJob;
++    bool m_writing = false;
++    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
++    std::optional<std::pair<std::string, std::map<std::string, ui::PointF>>> m_pendingWrite;
+     std::vector<base::FileWatch> m_folderWatches;
+     std::vector<base::Subscription> m_subscriptions;
+ };
+diff --git a/src/views/folderwindow.cpp b/src/views/folderwindow.cpp
+index 493a9ce..b1e41cd 100644
+--- a/src/views/folderwindow.cpp
++++ b/src/views/folderwindow.cpp
+@@ -1154,6 +1154,19 @@ void FolderWindow::showContextMenu(ui::PointF position)
+     if (!page)
+         return;
+     m_menu = createFolderMenu(page->model());
++    // On the empty folder: line the icons up, as Finder's menu does.
++    if (!page->model().hasSelection() && page->canCleanUp()) {
++        addCleanUpRows(
++                *m_menu, true,
++                [this] {
++                    if (FolderPage* current = currentPage())
++                        current->cleanUp();
++                },
++                [this](CleanUpKey key) {
++                    if (FolderPage* current = currentPage())
++                        current->cleanUpBy(key);
++                });
++    }
+     m_menu->popup(m_window.get(), position);
+ }
+ 
+@@ -1301,13 +1314,18 @@ void FolderWindow::buildMainMenu()
+     const size_t list = view->addItem(tr("as List"), [] { Preferences::instance().setViewMethod(Preferences::List); });
+     view->addSeparator();
+     ui::Menu* sort = view->addSubmenu(tr("Sort By"));
++    // Icons are placed freely, as on macOS: these line them up again.
++    const size_t cleanUp = view->addItem(tr("Clean Up"), onPage([](FolderPage& page) { page.cleanUp(); }));
++    ui::Menu* cleanUpBy = view->addSubmenu(tr("Clean Up By"));
+     view->addSeparator();
+     const size_t hidden = addAction(view, "showHidden");
+     view->addSeparator();
+     const size_t refresh = view->addItem(tr("Refresh"), onPage([](FolderPage& page) { page.model().refresh(); }));
+     view->setItemKeyEquivalent(refresh, "F5", 0);
+-    view->onAboutToShow = [prepare, view, icons, list, hidden] {
++    view->onAboutToShow = [this, prepare, view, icons, list, hidden, cleanUp] {
+         prepare();
++        const FolderPage* current = currentPage();
++        view->setItemEnabled(cleanUp, current && current->canCleanUp());
+         const Preferences& preferences = Preferences::instance();
+         view->setItemChecked(icons, preferences.viewMethod() == Preferences::Grid);
+         view->setItemChecked(list, preferences.viewMethod() == Preferences::List);
+@@ -1316,6 +1334,13 @@ void FolderWindow::buildMainMenu()
+         else
+             view->setItemKeyEquivalent(hidden, "h", ui::ControlModifier);
+     };
++    cleanUpBy->onAboutToShow = [this, cleanUpBy] {
++        const FolderPage* page = currentPage();
++        fillCleanUpBy(*cleanUpBy, page && page->canCleanUp(), [this](CleanUpKey key) {
++            if (FolderPage* current = currentPage())
++                current->cleanUpBy(key);
++        });
++    };
+     sort->onAboutToShow = [this, sort] {
+         sort->clear();
+         FolderPage* page = currentPage();
+diff --git a/src/views/gridview.cpp b/src/views/gridview.cpp
+index 6d62348..441b2e6 100644
+--- a/src/views/gridview.cpp
++++ b/src/views/gridview.cpp
+@@ -3,9 +3,11 @@
+ 
+ #include "views/gridview.h"
+ #include "core/preferences.h"
++#include "core/standardfolders.h"
+ #include "model/foldermodel.h"
+ #include "views/style.h"
+ 
++#include "base/url.h"
+ #include "ui/image_view.h"
+ #include "ui/keys.h"
+ #include "ui/label.h"
+@@ -15,6 +17,7 @@
+ #include "ui/window.h"
+ 
+ #include <algorithm>
++#include <unordered_set>
+ #include <cmath>
+ 
+ namespace fm {
+@@ -185,6 +188,28 @@ FolderGridView::FolderGridView(FolderModel& model)
+     setName("FolderGridView");
+     m_iconSize = Preferences::instance().gridIconSize();
+     updateMetrics();
++    // An icon dropped on the empty folder stays where it was let go.
++    m_subscriptions.push_back(model.move.connect([this](int x, int y, const std::vector<std::string>& urls) {
++        moveFree(x, y, urls);
++    }));
++    // A renamed icon keeps its place under the new name.
++    const auto nameOf = [](const std::string& url) { return fileName(base::url::toLocalFile(url).value_or(url)); };
++    m_subscriptions.push_back(model.renaming.connect([this, nameOf](const std::string& from, const std::string& to) {
++        const auto found = m_places.find(nameOf(from));
++        if (found == m_places.end() || nameOf(from) == nameOf(to))
++            return;
++        m_places[nameOf(to)] = found->second;
++        m_places.erase(nameOf(from));
++        if (onPlacesChanged)
++            onPlacesChanged(m_places);
++    }));
++    m_subscriptions.push_back(model.renameFailed.connect([this, nameOf](const std::string& from, const std::string& to) {
++        const auto found = m_places.find(nameOf(to));
++        if (found == m_places.end() || nameOf(from) == nameOf(to))
++            return;
++        m_places[nameOf(from)] = found->second;
++        m_places.erase(nameOf(to));
++    }));
+ }
+ 
+ FolderGridView::~FolderGridView() = default;
+@@ -220,6 +245,7 @@ void FolderGridView::setArrangement(std::shared_ptr<const ArrangedFolder> arrang
+     if (arrangement == m_arrangement)
+         return;
+     m_arrangement = std::move(arrangement);
++    m_free = freePlacement();
+     m_iconSize = m_arrangement && m_arrangement->layout.iconSize > 0 ? m_arrangement->layout.iconSize
+                                                                       : Preferences::instance().gridIconSize();
+     m_arrangedCells.clear();
+@@ -228,8 +254,23 @@ void FolderGridView::setArrangement(std::shared_ptr<const ArrangedFolder> arrang
+     requestPaint();
+ }
+ 
++bool FolderGridView::freePlacement() const
++{
++    return !m_arrangement && !model().isTrash() && !model().isSearching();
++}
++
++void FolderGridView::setPlaces(std::map<std::string, ui::PointF> places)
++{
++    if (places == m_places)
++        return;
++    m_places = std::move(places);
++    requestLayout();
++    requestPaint();
++}
++
+ void FolderGridView::updateMetrics()
+ {
++    m_free = freePlacement();
+     const int fromColumns = m_grid.count;
+     const double fromRowHeight = m_cellHeight;
+ 
+@@ -241,7 +282,7 @@ void FolderGridView::updateMetrics()
+         m_cellHeight = std::max(m_iconSize, lineHeight * 2) + kSmallSpacing * 2;
+     }
+ 
+-    if (m_arrangement) {
++    if (arranged()) {
+         arrangeCells();
+         return;
+     }
+@@ -249,18 +290,52 @@ void FolderGridView::updateMetrics()
+         reflow(fromColumns, fromRowHeight);
+ }
+ 
++ui::PointF FolderGridView::placeOf(const ui::RectF& cell) const
++{
++    // The icon's centre: the cell's when names are under the icons.
++    const double iconCentre = labelsBeside() ? m_iconSize / 2 + kLargeSpacing : m_grid.cellWidth / 2;
++    return {cell.x + iconCentre, cell.y + kSmallSpacing + m_iconSize / 2 - topInset()};
++}
++
++ui::RectF FolderGridView::slotRect(int slot) const
++{
++    const ui::Window* window = this->window();
++    const double scale = window ? window->scale() : 1;
++    const int column = slot % m_grid.count;
++    const int row = slot / m_grid.count;
++    return {std::floor(m_grid.x(column) * scale) / scale, topMargin() + row * m_cellHeight, m_grid.cellWidth,
++            m_cellHeight};
++}
++
+ void FolderGridView::arrangeCells()
+ {
+     const int count = model().count();
+     m_arrangedCells.assign(size_t(count), {});
+     const ui::Window* window = this->window();
+     const double scale = window ? window->scale() : 1;
+-    const auto& positions = m_arrangement->layout.positions;
++    const bool free = !m_arrangement;
++    const auto& positions = m_arrangement ? m_arrangement->layout.positions : m_places;
+     // The layout places icon centres from the content's top left, which
+     // starts under the bars.
+     const double top = topInset();
+     double bottom = top;
+     std::vector<int> unplaced;
++    // Free placement: the grid's cells that a placed icon covers are not
++    // offered to the ones without a place.
++    std::unordered_set<int64_t> taken;
++    const double pitch = m_grid.cellWidth + m_grid.gap;
++    const auto occupy = [&](const ui::RectF& cell) {
++        const double insetX = cell.width * 0.25;
++        const double insetY = cell.height * 0.25;
++        const int first = int(std::floor((cell.x + insetX - m_grid.gap) / pitch));
++        const int last = int(std::floor((cell.x + cell.width - insetX - m_grid.gap) / pitch));
++        const int above = int(std::floor((cell.y + insetY - topMargin()) / m_cellHeight));
++        const int below = int(std::floor((cell.y + cell.height - insetY - topMargin()) / m_cellHeight));
++        for (int row = std::max(0, above); row <= below; ++row) {
++            for (int column = std::max(0, first); column <= std::min(last, m_grid.count - 1); ++column)
++                taken.insert(int64_t(row) * m_grid.count + column);
++        }
++    };
+     for (int index = 0; index < count; ++index) {
+         const FileItemPtr file = model().item(rowOf(index));
+         const auto found = file ? positions.find(file->name) : positions.end();
+@@ -268,12 +343,32 @@ void FolderGridView::arrangeCells()
+             unplaced.push_back(index);
+             continue;
+         }
++        double centre = found->second.x;
++        double middle = found->second.y;
++        if (free) {
++            // Never out of reach, whatever window the place was made in.
++            centre = std::clamp(centre, m_grid.cellWidth / 2, std::max(m_grid.cellWidth / 2, geometry().width - m_grid.cellWidth / 2));
++            middle = std::max(middle, kSmallSpacing + m_iconSize / 2);
++        }
+         // The icon's centre: the cell's when names are under the icons.
+         const double iconCentre = labelsBeside() ? m_iconSize / 2 + kLargeSpacing : m_grid.cellWidth / 2;
+-        const double x = std::round((found->second.x - iconCentre) * scale) / scale;
+-        const double y = std::round((top + found->second.y - kSmallSpacing - m_iconSize / 2) * scale) / scale;
++        const double x = std::round((centre - iconCentre) * scale) / scale;
++        const double y = std::round((top + middle - kSmallSpacing - m_iconSize / 2) * scale) / scale;
+         m_arrangedCells[size_t(index)] = {x, y, m_grid.cellWidth, m_cellHeight};
+         bottom = std::max(bottom, y + m_cellHeight);
++        if (free)
++            occupy(m_arrangedCells[size_t(index)]);
++    }
++    if (free) {
++        int64_t slot = 0;
++        for (const int index : unplaced) {
++            while (taken.count(slot))
++                ++slot;
++            m_arrangedCells[size_t(index)] = slotRect(int(slot));
++            bottom = std::max(bottom, m_arrangedCells[size_t(index)].y + m_cellHeight);
++            ++slot;
++        }
++        return;
+     }
+     for (size_t i = 0; i < unplaced.size(); ++i) {
+         const int column = int(i) % m_grid.count;
+@@ -286,8 +381,11 @@ void FolderGridView::arrangeCells()
+ int FolderGridView::arrangedIndexAt(ui::PointF content) const
+ {
+     // Later cells are drawn over earlier ones.
++    // An icon being dragged is not the target of its own drop.
++    const bool dragging = model().dragging();
+     for (int index = int(m_arrangedCells.size()) - 1; index >= 0; --index) {
+-        if (m_arrangedCells[size_t(index)].contains(content))
++        if (m_arrangedCells[size_t(index)].contains(content)
++            && !(dragging && model().isSelected(rowOf(index))))
+             return index;
+     }
+     return -1;
+@@ -334,7 +432,7 @@ void FolderGridView::layout()
+ 
+ double FolderGridView::minimumContentHeight() const
+ {
+-    if (m_arrangement) {
++    if (arranged()) {
+         double bottom = 0;
+         for (const ui::RectF& cell : m_arrangedCells)
+             bottom = std::max(bottom, cell.y + cell.height);
+@@ -347,7 +445,7 @@ double FolderGridView::minimumContentHeight() const
+ 
+ ui::RectF FolderGridView::cellRect(int index) const
+ {
+-    if (m_arrangement)
++    if (arranged())
+         return index >= 0 && size_t(index) < m_arrangedCells.size() ? m_arrangedCells[size_t(index)] : ui::RectF {};
+     const int column = index % m_grid.count;
+     const int row = index / m_grid.count;
+@@ -369,7 +467,7 @@ int FolderGridView::columnAt(double x) const
+ 
+ int FolderGridView::indexAt(ui::PointF content) const
+ {
+-    if (m_arrangement)
++    if (arranged())
+         return arrangedIndexAt(content);
+     const double y = content.y - topMargin();
+     const int column = columnAt(content.x);
+@@ -382,7 +480,7 @@ int FolderGridView::indexAt(ui::PointF content) const
+ 
+ void FolderGridView::rectangleSelect(const ui::RectF& band)
+ {
+-    if (m_arrangement) {
++    if (arranged()) {
+         std::vector<int> indices;
+         for (int index = 0; index < int(m_arrangedCells.size()); ++index) {
+             const ui::RectF cell = m_arrangedCells[size_t(index)];
+@@ -453,7 +551,7 @@ void FolderGridView::updateItems()
+     const int count = model().count();
+     const double top = scrollPosition().y;
+     const double bottom = top + geometry().height;
+-    if (m_arrangement) {
++    if (arranged()) {
+         if (int(m_arrangedCells.size()) != count)
+             arrangeCells();
+         const ui::RectF visible {0, top, geometry().width, geometry().height};
+@@ -519,7 +617,17 @@ bool FolderGridView::navigateArranged(int dx, int dy, uint32_t modifiers)
+ 
+ bool FolderGridView::navigate(const ui::KeyEvent& event)
+ {
+-    if (m_arrangement) {
++    if (!m_arrangement) {
++        if ((event.key == '=' || event.key == '+') && (event.modifiers & ui::ControlModifier)) {
++            increaseIconSize();
++            return true;
++        }
++        if (event.key == '-' && (event.modifiers & ui::ControlModifier)) {
++            decreaseIconSize();
++            return true;
++        }
++    }
++    if (arranged()) {
+         if (event.key == ui::key::Left)
+             return navigateArranged(-1, 0, event.modifiers);
+         if (event.key == ui::key::Right)
+@@ -576,4 +684,132 @@ bool FolderGridView::scroll(const ui::ScrollEvent& event)
+     return FolderView::scroll(event);
+ }
+ 
++void FolderGridView::freezePlaces()
++{
++    if (int(m_arrangedCells.size()) != model().count())
++        arrangeCells();
++    for (int index = 0; index < model().count(); ++index) {
++        const FileItemPtr file = model().item(rowOf(index));
++        if (file && !m_places.contains(file->name))
++            m_places[file->name] = placeOf(m_arrangedCells[size_t(index)]);
++    }
++}
++
++void FolderGridView::placesChanged()
++{
++    arrangeCells();
++    requestLayout();
++    requestPaint();
++    if (onPlacesChanged)
++        onPlacesChanged(m_places);
++}
++
++void FolderGridView::moveFree(int x, int y, const std::vector<std::string>& urls)
++{
++    if (!freePlacement())
++        return;
++    freezePlaces();
++    // A drag that started on an icon moves every dragged icon by what the
++    // pointer travelled; files from elsewhere land centred on the pointer,
++    // each a little below and beside the one before.
++    const ui::PointF drop = toContent({double(x), double(y)});
++    const int anchor = model().dragging() ? dragIndex() : -1;
++    const ui::PointF travel {drop.x - dragGrab().x, drop.y - dragGrab().y};
++    double stagger = 0;
++    bool moved = false;
++    for (const std::string& url : urls) {
++        const int row = model().rowForUrl(url);
++        const FileItemPtr file = row >= 0 ? model().item(row) : nullptr;
++        if (!file || size_t(row) >= m_arrangedCells.size())
++            continue;
++        ui::PointF place = placeOf(m_arrangedCells[size_t(row)]);
++        if (anchor >= 0) {
++            place.x += travel.x;
++            place.y += travel.y;
++        } else {
++            place = placeOf({drop.x - m_grid.cellWidth / 2 + stagger, drop.y - m_cellHeight / 2 + stagger,
++                             m_grid.cellWidth, m_cellHeight});
++            stagger += 16;
++        }
++        place.x = std::clamp(place.x, m_grid.cellWidth / 2,
++                             std::max(m_grid.cellWidth / 2, geometry().width - m_grid.cellWidth / 2));
++        place.y = std::max(place.y, kSmallSpacing + m_iconSize / 2);
++        m_places[file->name] = {std::round(place.x), std::round(place.y)};
++        moved = true;
++    }
++    if (moved)
++        placesChanged();
++}
++
++void FolderGridView::cleanUp()
++{
++    if (!freePlacement())
++        return;
++    freezePlaces();
++    struct Item
++    {
++        int index;
++        std::string name;
++        ui::RectF cell;
++    };
++    std::vector<Item> items;
++    for (int index = 0; index < model().count(); ++index) {
++        const FileItemPtr file = model().item(rowOf(index));
++        if (file && !model().isBlank(rowOf(index)))
++            items.push_back({index, file->name, m_arrangedCells[size_t(index)]});
++    }
++    // Top to bottom, then left to right, so a row of icons keeps its order.
++    const double rowHeight = std::max(1.0, m_cellHeight);
++    std::stable_sort(items.begin(), items.end(), [rowHeight](const Item& a, const Item& b) {
++        const double rowA = std::round(a.cell.y / rowHeight);
++        const double rowB = std::round(b.cell.y / rowHeight);
++        return rowA != rowB ? rowA < rowB : a.cell.x < b.cell.x;
++    });
++    const double pitch = m_grid.cellWidth + m_grid.gap;
++    const int columns = m_grid.count;
++    const int rows = std::max(1, int(items.size() / size_t(std::max(1, columns))) + 2);
++    std::unordered_set<int64_t> taken;
++    const auto free = [&](int column, int row) {
++        return column >= 0 && column < columns && row >= 0 && !taken.count(int64_t(row) * columns + column);
++    };
++    for (const Item& item : items) {
++        const int wantedColumn = std::clamp(int(std::lround((item.cell.x - m_grid.gap) / pitch)), 0, columns - 1);
++        const int wantedRow = std::max(0, int(std::lround((item.cell.y - topMargin()) / m_cellHeight)));
++        int column = wantedColumn;
++        int row = wantedRow;
++        // The nearest free cell, ring by ring around the one wanted.
++        for (int radius = 0; !free(column, row) && radius <= columns + rows; ++radius) {
++            bool found = false;
++            for (int dy = -radius; dy <= radius && !found; ++dy) {
++                for (int dx = -radius; dx <= radius && !found; ++dx) {
++                    if (std::max(std::abs(dx), std::abs(dy)) != radius)
++                        continue;
++                    if (free(wantedColumn + dx, wantedRow + dy)) {
++                        column = wantedColumn + dx;
++                        row = wantedRow + dy;
++                        found = true;
++                    }
++                }
++            }
++        }
++        taken.insert(int64_t(row) * columns + column);
++        m_places[item.name] = placeOf(slotRect(row * columns + column));
++    }
++    placesChanged();
++}
++
++void FolderGridView::cleanUpBy(CleanUpKey key)
++{
++    if (!freePlacement())
++        return;
++    freezePlaces();
++    int slot = 0;
++    for (const int row : rowsForCleanUp(model(), key)) {
++        const FileItemPtr file = model().item(row);
++        if (file)
++            m_places[file->name] = placeOf(slotRect(slot++));
++    }
++    placesChanged();
++}
++
+ } // namespace fm
+diff --git a/src/views/gridview.h b/src/views/gridview.h
+index 67eafc9..a4a8622 100644
+--- a/src/views/gridview.h
++++ b/src/views/gridview.h
+@@ -4,11 +4,16 @@
+ #pragma once
+ 
+ #include "core/dsstore.h"
++#include "views/cleanup.h"
+ #include "views/icongridview.h"
+ 
+ #include "ui/image.h"
+ 
++#include <functional>
++#include <map>
+ #include <memory>
++#include <string>
++#include <vector>
+ 
+ namespace fm {
+ 
+@@ -49,7 +54,9 @@ struct ArrangedFolder
+ // The browser's icon grid. The columns follow the width as GridColumns
+ // shares it, the rows the icon size and two lines of name; items are made
+ // for the rows in sight only. An arranged folder puts each icon where its
+-// layout places it instead, over its background.
++// layout places it instead, over its background. Any other folder has free
++// placement, as on macOS: icons sit where they were put, as the folder's
++// .DS_Store keeps them, and the ones with no place yet fill the grid's free cells.
+ class FolderGridView : public IconGridView
+ {
+ public:
+@@ -67,6 +74,19 @@ public:
+     void increaseIconSize();
+     void decreaseIconSize();
+ 
++    // Whether icons are placed freely: not in an arranged folder, the trash or a search.
++    bool freePlacement() const;
++    // The icons' places, by file name: centres in points from the content's
++    // top left under the bars. Files without one take a free cell.
++    void setPlaces(std::map<std::string, ui::PointF> places);
++    const std::map<std::string, ui::PointF>& places() const { return m_places; }
++    // Called with every place after the user moved icons or cleaned up.
++    std::function<void(const std::map<std::string, ui::PointF>&)> onPlacesChanged;
++    // Snaps every icon to the nearest free cell, where it is.
++    void cleanUp();
++    // Lines the icons up in the grid in the order the key gives.
++    void cleanUpBy(CleanUpKey key);
++
+     int columns() const { return m_grid.count; }
+     double cellWidth() const { return m_grid.cellWidth; }
+     double cellHeight() const { return m_cellHeight; }
+@@ -90,11 +110,21 @@ protected:
+     void paint(ui::Painter& painter) override;
+ 
+ private:
++    // The hot paths ask this per icon: free placement is decided once per layout.
++    bool arranged() const { return m_arrangement || m_free; }
+     void updateMetrics();
+     // Each index's cell as the arrangement places it; the items it does not
+     // place in rows under the others.
+     void arrangeCells();
+     int arrangedIndexAt(ui::PointF content) const;
++    // An icon's place from its cell, as the layout keeps it.
++    ui::PointF placeOf(const ui::RectF& cell) const;
++    // The grid's cell number `slot`, filled across the rows.
++    ui::RectF slotRect(int slot) const;
++    // Gives every icon the place it has now, so that one moving leaves the others as they are.
++    void freezePlaces();
++    void moveFree(int x, int y, const std::vector<std::string>& urls);
++    void placesChanged();
+     bool navigateArranged(int dx, int dy, uint32_t modifiers);
+     // A new icon size moves every row; the one at the top of the view stays
+     // there instead of whatever lands under it. A new column count alone
+@@ -105,8 +135,11 @@ private:
+ 
+     GridColumns m_grid;
+     double m_cellHeight = 0;
++    bool m_free = true;
+     std::shared_ptr<const ArrangedFolder> m_arrangement;
+     std::vector<ui::RectF> m_arrangedCells;
++    std::map<std::string, ui::PointF> m_places;
++    std::vector<base::Subscription> m_subscriptions;
+     base::Subscription m_preferences;
+ };
+ 
+diff --git a/tests/dsstore_test.cpp b/tests/dsstore_test.cpp
+index 8d01ac8..037ba2e 100644
+--- a/tests/dsstore_test.cpp
++++ b/tests/dsstore_test.cpp
+@@ -10,10 +10,13 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <filesystem>
++#include <map>
++#include <optional>
+ #include <string>
+ #include <utility>
+ #include <vector>
+ 
++namespace ui = cutefish::ui;
+ using fm::FolderLayout;
+ using fmtest::TemporaryDir;
+ using fmtest::writeFile;
+@@ -279,3 +282,54 @@ TEST(DsStoreTest, RefusesWhatIsNoStoreOrPlacesNothing)
+     const std::string whole = store({record("Editor.app", "Iloc", "blob", location(1, 2))});
+     EXPECT_FALSE(fm::parseFolderLayout(whole.substr(0, 0x900), "/"));
+ }
++
++// What is written is what is read back, whatever the size of the folder: a few
++// icons in one node, thousands over a tree of several.
++TEST(DsStoreTest, WritesPlacesThatReadBack)
++{
++    for (const int count : {0, 3, 400, 3000}) {
++        std::map<std::string, ui::PointF> places;
++        for (int i = 0; i < count; ++i)
++            places["File " + std::to_string(i) + " \xc3\xa9.txt"] = {double(20 + i % 30 * 90), double(i / 30 * 100 - 7)};
++        places["Zebra"] = {-5, 12};
++        places["apple"] = {10, 20};
++        const std::optional<std::string> data = fm::serializeIconPositions({}, places);
++        ASSERT_TRUE(data) << count;
++        const std::optional<fm::FolderLayout> layout = fm::parseFolderLayout(*data, "/");
++        ASSERT_TRUE(layout) << count;
++        EXPECT_EQ(places, layout->positions) << count;
++    }
++}
++
++// Everything else a file keeps stays as it is, and only the icons' places change.
++TEST(DsStoreTest, KeepsTheOtherRecordsAndDropsGonePlaces)
++{
++    const std::string before = store({record(".", "vSrn", "long", std::string("\0\0\0\1", 4)),
++                                      record("kept.txt", "Iloc", "blob", location(10, 10)),
++                                      record("gone.txt", "Iloc", "blob", location(50, 50)),
++                                      record("other.txt", "Iloc", "blob", location(70, 70))});
++    const std::optional<std::string> data = fm::serializeIconPositions(
++            before, {{"kept.txt", {300, 400}}, {"new.txt", {1, 2}}},
++            [](const std::string& name) { return name != "gone.txt"; });
++    ASSERT_TRUE(data);
++    const std::optional<fm::FolderLayout> layout = fm::parseFolderLayout(*data, "/");
++    ASSERT_TRUE(layout);
++    EXPECT_EQ((std::map<std::string, ui::PointF>{{"kept.txt", {300, 400}}, {"new.txt", {1, 2}}, {"other.txt", {70, 70}}}),
++              layout->positions);
++    // Not a store: left alone rather than overwritten.
++    EXPECT_FALSE(fm::serializeIconPositions("not a store", {{"a", {1, 2}}}));
++}
++
++// On disk: the file is made, then changed in place.
++TEST(DsStoreTest, WritesTheFoldersFile)
++{
++    TemporaryDir dir;
++    writeFile(dir.path() + "/a.txt", "x");
++    writeFile(dir.path() + "/b.txt", "x");
++    ASSERT_TRUE(fm::writeIconPositions(dir.path(), {{"a.txt", {10, 20}}, {"b.txt", {30, 40}}}));
++    ASSERT_TRUE(fm::writeIconPositions(dir.path(), {{"a.txt", {11, 21}}}));
++    const std::optional<fm::FolderLayout> layout = fm::readFolderLayout(dir.path());
++    ASSERT_TRUE(layout);
++    // b.txt is still in the folder, so its place stays.
++    EXPECT_EQ((std::map<std::string, ui::PointF>{{"a.txt", {11, 21}}, {"b.txt", {30, 40}}}), layout->positions);
++}
